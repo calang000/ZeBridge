@@ -3,13 +3,15 @@ const posix = std.posix;
 const wal_stream = @import("wal_stream.zig");
 const pgoutput = @import("pgoutput.zig");
 const nats_publisher = @import("nats_publisher.zig");
+const batch_publisher = @import("batch_publisher.zig");
 const replication_setup = @import("replication_setup.zig");
 const msgpack = @import("msgpack");
 const http_server = @import("http_server.zig");
 const metrics_mod = @import("metrics.zig");
 const wal_monitor = @import("wal_monitor.zig");
+const pg_setup = @import("pg_setup.zig");
 
-pub const log = std.log.scoped(.bridge_demo);
+pub const log = std.log.scoped(.bridge);
 
 // Global flag for graceful shutdown (shared with HTTP server)
 var should_stop = std.atomic.Value(bool).init(false);
@@ -61,6 +63,7 @@ const Args = struct {
     slot_name: []const u8,
     publication_name: []const u8,
     tables: []const []const u8, // Empty slice = all tables
+    enable_batch: bool, // Enable batching
 
     pub fn parseArgs(allocator: std.mem.Allocator) !Args {
         // Parse command-line arguments
@@ -68,12 +71,15 @@ const Args = struct {
         _ = args.skip(); // Skip program name
         var stream_name: []const u8 = "CDC_BRIDGE"; // default
         var http_port: u16 = 8080; // default
-        var slot_name: []const u8 = "bridge_demo_slot"; // default
-        var publication_name: []const u8 = "bridge_demo_pub"; // default
+        var slot_name: []const u8 = "bridge_slot"; // default
+        var publication_name: []const u8 = "bridge_pub"; // default
         var tables: []const []const u8 = &.{}; // default: all tables
+        var enable_batch: bool = false; // default: disabled
 
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--stream")) {
+            if (std.mem.eql(u8, arg, "--batch")) {
+                enable_batch = true;
+            } else if (std.mem.eql(u8, arg, "--stream")) {
                 if (args.next()) |value| {
                     stream_name = value;
                 }
@@ -99,15 +105,24 @@ const Args = struct {
                         tables = &.{}; // Empty = all tables
                     } else {
                         // Parse comma-separated table names
-                        var table_list: std.ArrayList([]const u8) = .empty;
-                        // defer table_list.deinit(allocator);
+                        var table_list = std.ArrayList([]const u8){};
+                        defer table_list.deinit(allocator);
+
                         var iter = std.mem.splitScalar(u8, value, ',');
                         while (iter.next()) |table_name| {
-                            const trimmed = std.mem.trim(u8, table_name, &std.ascii.whitespace);
+                            const trimmed = std.mem.trim(
+                                u8,
+                                table_name,
+                                &std.ascii.whitespace,
+                            );
+
                             if (trimmed.len > 0) {
-                                try table_list.append(allocator, trimmed);
+                                // Heap-allocate the string to ensure it outlives parseArgs()
+                                const owned = try allocator.dupe(u8, trimmed);
+                                try table_list.append(allocator, owned);
                             }
                         }
+
                         tables = try table_list.toOwnedSlice(allocator);
                     }
                 }
@@ -120,15 +135,12 @@ const Args = struct {
             .slot_name = slot_name,
             .publication_name = publication_name,
             .tables = tables,
+            .enable_batch = enable_batch,
         };
     }
 };
 
 pub fn main() !void {
-    // const Gpa = std.heap.GeneralPurposeAllocator(.{});
-    // var gpa = Gpa{};
-    // defer _ = gpa.deinit();
-    // const allocator = gpa.allocator();
     const IS_DEBUG = @import("builtin").mode == .Debug;
 
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -140,23 +152,24 @@ pub fn main() !void {
 
     const parsed_args = try Args.parseArgs(allocator);
     defer {
-        // Free tables slice if allocated
-        if (parsed_args.tables.len > 0) {
-            allocator.free(parsed_args.tables);
+        for (parsed_args.tables) |table| {
+            allocator.free(table);
         }
+        allocator.free(parsed_args.tables);
     }
+
     log.info("Starting CDC Bridge with parameters:\n", .{});
-    log.info("Publication name: {s}\n", .{parsed_args.publication_name});
-    log.info("Slot name: {s}\n", .{parsed_args.slot_name});
-    log.info("Stream name: {s}\n", .{parsed_args.stream_name});
-    log.info("HTTP port: {d}\n", .{parsed_args.http_port});
+    log.info("Publication name: {s}", .{parsed_args.publication_name});
+    log.info("Slot name: {s}", .{parsed_args.slot_name});
+    log.info("Stream name: {s}", .{parsed_args.stream_name});
+    log.info("HTTP port: {d}", .{parsed_args.http_port});
 
     if (parsed_args.tables.len == 0) {
-        log.info("Tables: ALL\n", .{});
+        log.info("Tables: ALL", .{});
     } else {
         const parsed_tables = try std.mem.join(allocator, ", ", parsed_args.tables);
         defer allocator.free(parsed_tables);
-        log.info("Tables: {s}\n", .{parsed_tables});
+        log.info("Tables: {s}", .{parsed_tables});
     }
 
     // Register signal handlers for graceful shutdown
@@ -174,32 +187,41 @@ pub fn main() !void {
     var metrics = metrics_mod.Metrics.init();
 
     // Start HTTP server in background thread (publisher will be set later)
-    var http_srv = try http_server.Server.init(allocator, parsed_args.http_port, &should_stop, &metrics, null);
-    const http_thread = try std.Thread.spawn(.{}, http_server.Server.run, .{&http_srv});
+    var http_srv = try http_server.Server.init(
+        allocator,
+        parsed_args.http_port,
+        &should_stop,
+        &metrics,
+        null,
+    );
+    const http_thread = try std.Thread.spawn(
+        .{},
+        http_server.Server.run,
+        .{&http_srv},
+    );
     defer http_thread.join();
-
-    // Start WAL lag monitor in background thread
-    const monitor_config = wal_monitor.Config{
-        .host = "127.0.0.1",
-        .port = 5432,
-        .user = "postgres",
-        .password = "postgres",
-        .database = "postgres",
-        .slot_name = parsed_args.slot_name,
-        .check_interval_seconds = 30,
-    };
-    const monitor_thread = try std.Thread.spawn(.{}, wal_monitor.monitorWalLag, .{ &metrics, monitor_config, &should_stop, allocator });
-    defer monitor_thread.join();
 
     // 1. Create replication slot and publication using libpq
     log.info("1. Setting up replication infrastructure...", .{});
-    const setup = replication_setup.ReplicationSetup{
-        .allocator = allocator,
-        .host = "127.0.0.1",
+
+    // PostgreSQL connection configuration
+    const pg_host = std.process.getEnvVarOwned(allocator, "POSTGRES_HOST") catch |err| blk: {
+        log.info("POSTGRES_HOST env var not set ({}), using default 127.0.0.1", .{err});
+        break :blk try allocator.dupe(u8, "127.0.0.1");
+    };
+    defer allocator.free(pg_host);
+
+    const pg_config = pg_setup.PgSetup{
+        .host = pg_host,
         .port = 5432,
         .user = "postgres",
         .password = "postgres",
         .database = "postgres",
+    };
+
+    const setup = replication_setup.ReplicationSetup{
+        .allocator = allocator,
+        .pg_config = &pg_config,
     };
 
     // Create null-terminated versions for C APIs (kept alive for entire program)
@@ -210,9 +232,22 @@ pub fn main() !void {
 
     try setup.createSlot(slot_name_z);
     try setup.createPublication(pub_name_z, parsed_args.tables);
-    log.info("✓ Replication infrastructure ready\n", .{});
+    log.info(" ✓ Replication infrastructure ready\n", .{});
 
-    // 2. Connect to NATS JetStream
+    // 2. Start WAL lag monitor in background thread
+    const monitor_config = wal_monitor.Config{
+        .pg_config = &pg_config,
+        .slot_name = parsed_args.slot_name,
+        .check_interval_seconds = 30,
+    };
+    const monitor_thread = try std.Thread.spawn(
+        .{},
+        wal_monitor.monitorWalLag,
+        .{ &metrics, monitor_config, &should_stop, allocator },
+    );
+    defer monitor_thread.join();
+
+    // 3. Connect to NATS JetStream
     log.info("2. Connecting to NATS JetStream...", .{});
     var publisher = try nats_publisher.Publisher.init(allocator, .{
         .url = "nats://localhost:4222",
@@ -247,34 +282,37 @@ pub fn main() !void {
         .name = stream_name_z,
         .subjects = &.{subject_z},
     };
-    try nats_publisher.createStream(publisher.js.?, allocator, stream_config);
+    try nats_publisher.createStream(
+        publisher.js.?,
+        allocator,
+        stream_config,
+    );
     log.info("✓ NATS JetStream connected\n", .{});
 
     // Make publisher available to HTTP server for stream management
     http_srv.nats_publisher = &publisher;
 
-    // 3. Get current LSN to skip historical data
-    log.info("3. Getting current LSN position...", .{});
+    // 4. Get current LSN to skip historical data
+    log.info(" 3. Getting current LSN position...", .{});
     const current_lsn = try setup.getCurrentLSN();
     defer allocator.free(current_lsn);
     log.info("Current LSN: {s}\n", .{current_lsn});
 
-    // 4. Connect to replication stream starting from current LSN
-    log.info("4. Connecting to WAL replication stream...", .{});
-    var pg_stream = wal_stream.ReplicationStream.init(allocator, .{
-        .host = "127.0.0.1",
-        .port = 5432,
-        .user = "postgres",
-        .password = "postgres",
-        .database = "postgres",
-        .slot_name = slot_name_z,
-        .publication_name = pub_name_z,
-    });
+    // 5. Connect to replication stream starting from current LSN
+    log.info(" 4. Connecting to WAL replication stream...", .{});
+    var pg_stream = wal_stream.ReplicationStream.init(
+        allocator,
+        .{
+            .pg_config = &pg_config,
+            .slot_name = slot_name_z,
+            .publication_name = pub_name_z,
+        },
+    );
     defer pg_stream.deinit();
 
     try pg_stream.connect();
     try pg_stream.startStreaming(current_lsn);
-    log.info("✓ WAL replication stream started from LSN {s}\n", .{current_lsn});
+    log.info(" ✓ WAL replication stream started from LSN {s}\n", .{current_lsn});
 
     // Mark as connected in metrics
     metrics.setConnected(true);
@@ -282,9 +320,8 @@ pub fn main() !void {
     // 5. Stream CDC events to NATS
     // This bridge waits for PostgreSQL events generated by the Elixir producer
     // Run the Elixir producer to generate INSERT/UPDATE/DELETE events
-    log.info("5. Streaming CDC events from PostgreSQL to NATS...\n", .{});
+    log.info("5. Streaming events from PostgreSQL to NATS...\n", .{});
     log.info("   Subject pattern: {s}\n", .{lower_subject});
-    log.info("   Generate events with: cd consumer && mix run -e 'Producer.run_test(500)'\n", .{});
 
     // Compute subject prefix (without the wildcard suffix)
     // Example: "cdc_bridge.>" -> "cdc_bridge"
@@ -407,7 +444,7 @@ pub fn main() !void {
                                     try publisher.publish(subject, payload, msg_id);
                                     cdc_events += 1;
                                     metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: cdc.{s} (msg_id: {s})", .{ subject, msg_id });
+                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .update => |upd| {
@@ -433,7 +470,7 @@ pub fn main() !void {
                                     try publisher.publish(subject, payload, msg_id);
                                     cdc_events += 1;
                                     metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: cdc.{s} (msg_id: {s})", .{ subject, msg_id });
+                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .delete => |del| {
@@ -459,7 +496,7 @@ pub fn main() !void {
                                     try publisher.publish(subject, payload, msg_id);
                                     cdc_events += 1;
                                     metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: cdc.{s} (msg_id: {s})", .{ subject, msg_id });
+                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .commit => |c| {
@@ -565,14 +602,8 @@ pub fn main() !void {
         }
     }
 
-    log.info("\n=== Bridge Session Summary ===", .{});
+    log.info("\n=== Bridge Session Summary ------------------------------", .{});
     log.info("Total WAL messages received: {d}", .{msg_count});
     log.info("CDC events published to NATS: {d}", .{cdc_events});
     log.info("Bridge stopped gracefully\n", .{});
-
-    log.info("To monitor the NATS stream:", .{});
-    log.info("  nats stream info CDC_BRIDGE", .{});
-    log.info("  nats sub 'cdc.>'", .{});
-    log.info("\nTo generate more events:", .{});
-    log.info("  cd consumer && mix run -e 'Producer.run_test(N)'", .{});
 }
