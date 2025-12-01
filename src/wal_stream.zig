@@ -1,6 +1,9 @@
+//! WAL streaming module for PostgreSQL logical replication
+//!
+//! Handles connecting to PostgreSQL in replication mode, starting replication from a slot,
+//! receiving WAL messages ('k' and ''), and sending status updates.
 const std = @import("std");
-const cdc = @import("cdc.zig");
-const pg_setup = @import("pg_setup.zig");
+const pg_conn = @import("pg_conn.zig");
 
 pub const log = std.log.scoped(.wal_stream);
 
@@ -10,7 +13,7 @@ const c = @cImport({
 });
 
 pub const StreamConfig = struct {
-    pg_config: *const pg_setup.PgSetup,
+    pg_config: *const pg_conn.PgConf,
     slot_name: [:0]const u8 = "bridge_stream_slot",
     publication_name: [:0]const u8 = "bridge_stream_pub",
 };
@@ -38,13 +41,13 @@ pub const ReplicationStream = struct {
 
         if (c.PQstatus(self.conn) != c.CONNECTION_OK) {
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("Connection failed: {s}", .{err_msg});
+            log.err("🔴 Connection failed: {s}", .{err_msg});
             c.PQfinish(self.conn);
             self.conn = null;
             return error.ConnectionFailed;
         }
 
-        log.info("✓ Connected to PostgreSQL (replication mode)", .{});
+        log.info("✅ Connected to PostgreSQL (replication mode)", .{});
     }
 
     pub fn deinit(self: *ReplicationStream) void {
@@ -52,7 +55,7 @@ pub const ReplicationStream = struct {
             c.PQfinish(conn);
             self.conn = null;
         }
-        log.info("Disconnected from PostgreSQL", .{});
+        log.info("🥁 Disconnected from PostgreSQL", .{});
     }
 
     /// Start streaming from the replication slot
@@ -73,7 +76,7 @@ pub const ReplicationStream = struct {
         );
         defer self.allocator.free(query);
 
-        log.info("Starting replication: {s}", .{query});
+        log.info("Starting replication...", .{});
 
         const result = c.PQexec(self.conn, query.ptr);
         defer c.PQclear(result);
@@ -81,12 +84,12 @@ pub const ReplicationStream = struct {
         const status = c.PQresultStatus(result);
         if (status != c.PGRES_COPY_BOTH) {
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("START_REPLICATION failed: {s}", .{err_msg});
-            log.err("Expected COPY_BOTH mode, got status: {d}", .{status});
+            log.err("🔴 START_REPLICATION failed: {s}", .{err_msg});
+            log.err("🔴 Expected COPY_BOTH mode, got status: {d}", .{status});
             return error.StartReplicationFailed;
         }
 
-        log.info("✓ Replication started successfully", .{});
+        log.info("✅ Replication started successfully", .{});
     }
 
     /// Receive one WAL message from the stream
@@ -99,7 +102,7 @@ pub const ReplicationStream = struct {
         // This reads data from the network into libpq's internal buffer
         if (c.PQconsumeInput(self.conn) == 0) {
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("PQconsumeInput error: {s}", .{err_msg});
+            log.err("🔴 PQconsumeInput error: {s}", .{err_msg});
             return error.ConsumeInputFailed;
         }
 
@@ -121,12 +124,12 @@ pub const ReplicationStream = struct {
             return null;
         } else if (result == -1) {
             // End of copy stream
-            log.info("Replication stream ended", .{});
+            log.info("⚠️ Replication stream ended", .{});
             return error.StreamEnded;
         } else {
             // Error (-2)
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("PQgetCopyData error: {s}", .{err_msg});
+            log.err("🔴 PQgetCopyData error: {s}", .{err_msg});
             return error.CopyDataFailed;
         }
     }
@@ -227,7 +230,7 @@ pub const ReplicationStream = struct {
         const result = c.PQputCopyData(self.conn, @ptrCast(&buffer), buffer.len);
         if (result != 1) {
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("Failed to send status update: {s}", .{err_msg});
+            log.err("⚠️ Failed to send status update: {s}", .{err_msg});
             return error.StatusUpdateFailed;
         }
 
@@ -235,7 +238,7 @@ pub const ReplicationStream = struct {
         const flush_result = c.PQflush(self.conn);
         if (flush_result == -1) {
             const err_msg = c.PQerrorMessage(self.conn);
-            log.err("Failed to flush status update: {s}", .{err_msg});
+            log.err("⚠️ Failed to flush status update: {s}", .{err_msg});
             return error.FlushFailed;
         }
 

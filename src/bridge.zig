@@ -1,3 +1,4 @@
+//! Bridge application that streams PostgreSQL CDC events to NATS JetStream using pgoutput format
 const std = @import("std");
 const posix = std.posix;
 const wal_stream = @import("wal_stream.zig");
@@ -9,96 +10,81 @@ const msgpack = @import("msgpack");
 const http_server = @import("http_server.zig");
 const metrics_mod = @import("metrics.zig");
 const wal_monitor = @import("wal_monitor.zig");
-const pg_setup = @import("pg_setup.zig");
+const pg_conn = @import("pg_conn.zig");
+const args = @import("args.zig");
 
 pub const log = std.log.scoped(.bridge);
 
 // Global flag for graceful shutdown (shared with HTTP server)
 var should_stop = std.atomic.Value(bool).init(false);
 
+/// Helper to process and publish a CDC event (INSERT/UPDATE/DELETE)
+fn processCdcEvent(
+    arena_allocator: std.mem.Allocator,
+    rel: pgoutput.RelationMessage,
+    tuple_data: pgoutput.TupleData,
+    operation: []const u8,
+    subject_prefix: []const u8,
+    wal_end: u64,
+    batch_pub: *batch_publisher.BatchPublisher,
+    metrics: *metrics_mod.Metrics,
+) !void {
+    // Decode tuple data to get actual column values
+    var decoded_values = pgoutput.decodeTuple(
+        arena_allocator,
+        tuple_data,
+        rel.columns,
+    ) catch |err| {
+        log.warn("Failed to decode tuple: {}", .{err});
+        return;
+    };
+    defer decoded_values.deinit();
+
+    // Extract ID value for logging (if present)
+    const id_str = if (decoded_values.get("id")) |id_value| blk: {
+        break :blk switch (id_value) {
+            .int32 => |v| try std.fmt.allocPrint(arena_allocator, "{d}", .{v}),
+            .int64 => |v| try std.fmt.allocPrint(arena_allocator, "{d}", .{v}),
+            .text => |v| try std.fmt.allocPrint(arena_allocator, "{s}", .{v}),
+            else => "?",
+        };
+    } else null;
+
+    // Convert operation to lowercase for NATS subject
+    const operation_lower = try std.ascii.allocLowerString(arena_allocator, operation);
+
+    // Create NATS subject
+    const subject = try std.fmt.allocPrintSentinel(
+        arena_allocator,
+        "{s}.{s}.{s}",
+        .{ subject_prefix, rel.name, operation_lower },
+        0,
+    );
+
+    // Generate message ID from WAL LSN for idempotent delivery
+    const msg_id = try std.fmt.allocPrint(
+        arena_allocator,
+        "{x}-{s}-{s}",
+        .{ wal_end, rel.name, operation_lower },
+    );
+
+    // Add to batch publisher with column data
+    try batch_pub.addEvent(subject, rel.name, operation, msg_id, decoded_values);
+    metrics.incrementCdcEvents();
+
+    // Log single line with table, operation, and ID
+    if (id_str) |id| {
+        log.info("{s} {s}.{s} id={s} → {s}", .{ operation, rel.namespace, rel.name, id, subject });
+    } else {
+        log.info("{s} {s}.{s} → {s}", .{ operation, rel.namespace, rel.name, subject });
+    }
+}
+
 // Signal handler for graceful shutdown
 fn handleShutdown(sig: c_int) callconv(.c) void {
     _ = sig;
     should_stop.store(true, .seq_cst);
 }
-
-const Args = struct {
-    stream_name: []const u8,
-    http_port: u16,
-    slot_name: []const u8,
-    publication_name: []const u8,
-    tables: []const []const u8, // Empty slice = all tables
-
-    pub fn parseArgs(allocator: std.mem.Allocator) !Args {
-        // Parse command-line arguments
-        var args = try std.process.argsWithAllocator(allocator);
-        _ = args.skip(); // Skip program name
-        var stream_name: []const u8 = "CDC_BRIDGE"; // default
-        var http_port: u16 = 8080; // default
-        var slot_name: []const u8 = "bridge_slot"; // default
-        var publication_name: []const u8 = "bridge_pub"; // default
-        var tables: []const []const u8 = &.{}; // default: all tables
-
-        while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--stream")) {
-                if (args.next()) |value| {
-                    stream_name = value;
-                }
-            } else if (std.mem.eql(u8, arg, "--port")) {
-                if (args.next()) |value| {
-                    http_port = std.fmt.parseInt(u16, value, 10) catch {
-                        log.err("--port requires a valid port number (1-65535)", .{});
-                        return error.InvalidArguments;
-                    };
-                }
-            } else if (std.mem.eql(u8, arg, "--slot")) {
-                if (args.next()) |value| {
-                    slot_name = value;
-                }
-            } else if (std.mem.eql(u8, arg, "--publication")) {
-                if (args.next()) |value| {
-                    publication_name = value;
-                }
-            } else if (std.mem.eql(u8, arg, "--table")) {
-                if (args.next()) |value| {
-                    // Check if "all" (case-insensitive)
-                    if (std.ascii.eqlIgnoreCase(value, "all")) {
-                        tables = &.{}; // Empty = all tables
-                    } else {
-                        // Parse comma-separated table names
-                        var table_list = std.ArrayList([]const u8){};
-                        defer table_list.deinit(allocator);
-
-                        var iter = std.mem.splitScalar(u8, value, ',');
-                        while (iter.next()) |table_name| {
-                            const trimmed = std.mem.trim(
-                                u8,
-                                table_name,
-                                &std.ascii.whitespace,
-                            );
-
-                            if (trimmed.len > 0) {
-                                // Heap-allocate the string to ensure it outlives parseArgs()
-                                const owned = try allocator.dupe(u8, trimmed);
-                                try table_list.append(allocator, owned);
-                            }
-                        }
-
-                        tables = try table_list.toOwnedSlice(allocator);
-                    }
-                }
-            }
-        }
-
-        return Args{
-            .stream_name = stream_name,
-            .http_port = http_port,
-            .slot_name = slot_name,
-            .publication_name = publication_name,
-            .tables = tables,
-        };
-    }
-};
 
 pub fn main() !void {
     const IS_DEBUG = @import("builtin").mode == .Debug;
@@ -110,7 +96,7 @@ pub fn main() !void {
         _ = gpa.detectLeaks();
     };
 
-    const parsed_args = try Args.parseArgs(allocator);
+    const parsed_args = try args.Args.parseArgs(allocator);
     defer {
         for (parsed_args.tables) |table| {
             allocator.free(table);
@@ -118,18 +104,18 @@ pub fn main() !void {
         allocator.free(parsed_args.tables);
     }
 
-    log.info("Starting CDC Bridge with parameters:\n", .{});
-    log.info("Publication name: {s}", .{parsed_args.publication_name});
-    log.info("Slot name: {s}", .{parsed_args.slot_name});
-    log.info("Stream name: {s}", .{parsed_args.stream_name});
-    log.info("HTTP port: {d}", .{parsed_args.http_port});
+    log.info("▶️ Starting CDC Bridge with parameters:\n", .{});
+    log.info("Publication name: \x1b[1m {s} \x1b[0m", .{parsed_args.publication_name});
+    log.info("Slot name: \x1b[1m {s} \x1b[0m", .{parsed_args.slot_name});
+    log.info("Stream name: \x1b[1m {s} \x1b[0m", .{parsed_args.stream_name});
+    log.info("HTTP port: \x1b[1m {d} \x1b[0m", .{parsed_args.http_port});
 
     if (parsed_args.tables.len == 0) {
-        log.info("Tables: ALL", .{});
+        log.info("Tables: \x1b[1m ALL\x1b[0m", .{});
     } else {
         const parsed_tables = try std.mem.join(allocator, ", ", parsed_args.tables);
         defer allocator.free(parsed_tables);
-        log.info("Tables: {s}", .{parsed_tables});
+        log.info("Tables: \x1b[1m {s} \x1b[0m", .{parsed_tables});
     }
 
     // Register signal handlers for graceful shutdown
@@ -141,7 +127,7 @@ pub fn main() !void {
     };
     posix.sigaction(posix.SIG.INT, &sigaction, null); // Ctrl+C
     posix.sigaction(posix.SIG.TERM, &sigaction, null); // kill command
-    log.info("Press Ctrl+C to stop gracefully\n", .{});
+    log.info("👋 Press \x1b[1m Ctrl+C \x1b[0m to stop gracefully\n", .{});
 
     // Initialize metrics
     var metrics = metrics_mod.Metrics.init();
@@ -161,27 +147,13 @@ pub fn main() !void {
     );
     defer http_thread.join();
 
-    // 1. Create replication slot and publication using libpq
-    log.info("1. Setting up replication infrastructure...", .{});
-
     // PostgreSQL connection configuration
-    const pg_host = std.process.getEnvVarOwned(allocator, "POSTGRES_HOST") catch |err| blk: {
-        log.info("POSTGRES_HOST env var not set ({}), using default 127.0.0.1", .{err});
-        break :blk try allocator.dupe(u8, "127.0.0.1");
-    };
-    defer allocator.free(pg_host);
+    var pg_config = try pg_conn.PgConf.init_from_env(allocator);
+    defer pg_config.deinit(allocator);
 
-    const pg_config = pg_setup.PgSetup{
-        .host = pg_host,
-        .port = 5432,
-        .user = "postgres",
-        .password = "postgres",
-        .database = "postgres",
-    };
-
-    const setup = replication_setup.ReplicationSetup{
+    const replication = replication_setup.ReplicationSetup{
         .allocator = allocator,
-        .pg_config = &pg_config,
+        .pg_config = pg_config,
     };
 
     // Create null-terminated versions for C APIs (kept alive for entire program)
@@ -190,9 +162,9 @@ pub fn main() !void {
     const pub_name_z = try allocator.dupeZ(u8, parsed_args.publication_name);
     defer allocator.free(pub_name_z);
 
-    try setup.createSlot(slot_name_z);
-    try setup.createPublication(pub_name_z, parsed_args.tables);
-    log.info(" ✓ Replication infrastructure ready\n", .{});
+    log.info("\nStarting PostgreSQL replication_slot and publication...", .{});
+    try replication.createSlot(slot_name_z);
+    try replication.createPublication(pub_name_z, parsed_args.tables);
 
     // 2. Start WAL lag monitor in background thread
     const monitor_config = wal_monitor.Config{
@@ -208,7 +180,7 @@ pub fn main() !void {
     defer monitor_thread.join();
 
     // 3. Connect to NATS JetStream
-    log.info("2. Connecting to NATS JetStream...", .{});
+    log.info("\nConnecting to NATS JetStream...", .{});
     var publisher = try nats_publisher.Publisher.init(allocator, .{
         .url = "nats://localhost:4222",
     });
@@ -247,7 +219,7 @@ pub fn main() !void {
         allocator,
         stream_config,
     );
-    log.info("✓ NATS JetStream connected\n", .{});
+    log.info("✅ NATS JetStream connected\n", .{});
 
     // Make publisher available to HTTP server for stream management
     http_srv.nats_publisher = &publisher;
@@ -260,15 +232,15 @@ pub fn main() !void {
     };
     var batch_pub = batch_publisher.BatchPublisher.init(allocator, &publisher, batch_config);
     defer batch_pub.deinit();
-    log.info("✓ Batch publishing enabled (max 100 events or 50ms or 64KB)\n", .{});
+    log.info("✅ Batch publishing enabled (max {d} events or {d}ms or {d}KB)\n", .{ batch_config.max_events, batch_config.max_wait_ms, batch_config.max_payload_bytes / 1024 });
 
-    // 4. Get current LSN to skip historical data
-    log.info(" 3. Getting current LSN position...", .{});
-    const current_lsn = try setup.getCurrentLSN();
+    // Get current LSN to skip historical data
+    log.info(" \nGetting current LSN position...", .{});
+    const current_lsn = try wal_monitor.getCurrentLSN(allocator, &pg_config);
     defer allocator.free(current_lsn);
-    log.info("Current LSN: {s}\n", .{current_lsn});
+    log.info("▶️ Current LSN: {s}\n", .{current_lsn});
 
-    // 5. Connect to replication stream starting from current LSN
+    // Connect to replication stream starting from current LSN
     log.info(" 4. Connecting to WAL replication stream...", .{});
     var pg_stream = wal_stream.ReplicationStream.init(
         allocator,
@@ -282,16 +254,14 @@ pub fn main() !void {
 
     try pg_stream.connect();
     try pg_stream.startStreaming(current_lsn);
-    log.info(" ✓ WAL replication stream started from LSN {s}\n", .{current_lsn});
+    log.info(" ✅ WAL replication stream started from LSN {s}\n", .{current_lsn});
 
     // Mark as connected in metrics
     metrics.setConnected(true);
 
     // 5. Stream CDC events to NATS
-    // This bridge waits for PostgreSQL events generated by the Elixir producer
-    // Run the Elixir producer to generate INSERT/UPDATE/DELETE events
-    log.info("5. Streaming events from PostgreSQL to NATS...\n", .{});
-    log.info("   Subject pattern: {s}\n", .{lower_subject});
+    // This bridge waits for PostgreSQL events generated by the producer
+    log.info("ℹ️ Subject pattern: \x1b[1m {s} \x1b[0m", .{lower_subject});
 
     // Compute subject prefix (without the wildcard suffix)
     // Example: "cdc_bridge.>" -> "cdc_bridge"
@@ -391,85 +361,54 @@ pub fn main() !void {
                                     var old_rel = old_entry.value;
                                     old_rel.deinit(allocator);
                                 }
-                                log.info("RELATION: {s}.{s} (id={d}, {d} columns)", .{ rel.namespace, rel.name, rel.relation_id, rel.columns.len });
+                                // log.info("RELATION: {s}.{s} (id={d}, {d} columns)", .{ rel.namespace, rel.name, rel.relation_id, rel.columns.len });
                             },
                             .begin => |b| {
                                 log.info("BEGIN: xid={d} lsn={x}", .{ b.xid, b.final_lsn });
                             },
                             .insert => |ins| {
                                 if (relation_map.get(ins.relation_id)) |rel| {
-                                    log.info("INSERT: {s}.{s}", .{ rel.namespace, rel.name });
-
-                                    // Publish to NATS (using arena for temporary allocations)
-                                    const subject = try std.fmt.allocPrintSentinel(
+                                    try processCdcEvent(
                                         arena_allocator,
-                                        "{s}.{s}.insert",
-                                        .{ subject_prefix, rel.name },
-                                        0,
+                                        rel,
+                                        ins.tuple_data,
+                                        "INSERT",
+                                        subject_prefix,
+                                        wal_msg.wal_end,
+                                        &batch_pub,
+                                        &metrics,
                                     );
-
-                                    // Generate message ID from WAL LSN for idempotent delivery
-                                    const msg_id = try std.fmt.allocPrint(
-                                        arena_allocator,
-                                        "{x}-{s}-insert",
-                                        .{ wal_msg.wal_end, rel.name },
-                                    );
-
-                                    // Add to batch publisher - encoding happens once
-                                    try batch_pub.addEvent(subject, rel.name, "INSERT", msg_id);
                                     cdc_events += 1;
-                                    metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .update => |upd| {
                                 if (relation_map.get(upd.relation_id)) |rel| {
-                                    log.info("UPDATE: {s}.{s}", .{ rel.namespace, rel.name });
-
-                                    const subject = try std.fmt.allocPrintSentinel(
+                                    try processCdcEvent(
                                         arena_allocator,
-                                        "{s}.{s}.update",
-                                        .{ subject_prefix, rel.name },
-                                        0,
+                                        rel,
+                                        upd.new_tuple,
+                                        "UPDATE",
+                                        subject_prefix,
+                                        wal_msg.wal_end,
+                                        &batch_pub,
+                                        &metrics,
                                     );
-
-                                    // Generate message ID from WAL LSN for idempotent delivery
-                                    const msg_id = try std.fmt.allocPrint(
-                                        arena_allocator,
-                                        "{x}-{s}-update",
-                                        .{ wal_msg.wal_end, rel.name },
-                                    );
-
-                                    // Add to batch publisher - encoding happens once
-                                    try batch_pub.addEvent(subject, rel.name, "UPDATE", msg_id);
                                     cdc_events += 1;
-                                    metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .delete => |del| {
                                 if (relation_map.get(del.relation_id)) |rel| {
-                                    log.info("DELETE: {s}.{s}", .{ rel.namespace, rel.name });
-
-                                    const subject = try std.fmt.allocPrintSentinel(
+                                    try processCdcEvent(
                                         arena_allocator,
-                                        "{s}.{s}.delete",
-                                        .{ subject_prefix, rel.name },
-                                        0,
+                                        rel,
+                                        del.old_tuple,
+                                        "DELETE",
+                                        subject_prefix,
+                                        wal_msg.wal_end,
+                                        &batch_pub,
+                                        &metrics,
                                     );
-
-                                    // Generate message ID from WAL LSN for idempotent delivery
-                                    const msg_id = try std.fmt.allocPrint(
-                                        arena_allocator,
-                                        "{x}-{s}-delete",
-                                        .{ wal_msg.wal_end, rel.name },
-                                    );
-
-                                    // Add to batch publisher - encoding happens once
-                                    try batch_pub.addEvent(subject, rel.name, "DELETE", msg_id);
                                     cdc_events += 1;
-                                    metrics.incrementCdcEvents();
-                                    log.info("  → Published to NATS: {s} (msg_id: {s})", .{ subject, msg_id });
                                 }
                             },
                             .commit => |c| {
@@ -500,7 +439,7 @@ pub fn main() !void {
                 const now = std.time.timestamp();
                 if (pending_ack_lsn > 0 and
                     (messages_since_ack >= status_update_message_count or
-                    now - last_status_update_time >= status_update_interval_seconds))
+                        now - last_status_update_time >= status_update_interval_seconds))
                 {
                     try pg_stream.sendStatusUpdate(pending_ack_lsn);
                     last_ack_lsn = pending_ack_lsn;
@@ -587,7 +526,7 @@ pub fn main() !void {
             std.Thread.sleep(2000 * std.time.ns_per_ms); // 2 seconds
 
             // Get latest LSN and reconnect
-            const reconnect_lsn = setup.getCurrentLSN() catch |lsn_err| {
+            const reconnect_lsn = wal_monitor.getCurrentLSN(allocator, &pg_config) catch |lsn_err| {
                 log.err("Failed to get LSN for reconnect: {}", .{lsn_err});
                 std.Thread.sleep(5000 * std.time.ns_per_ms); // Wait longer before retry
                 continue;
