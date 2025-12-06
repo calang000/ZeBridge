@@ -1,4 +1,4 @@
-defmodule Consumer.CdcConsumer do
+defmodule Consumer.Cdc do
   @moduledoc """
   JetStream pull consumer for CDC events from the Zig bridge.
 
@@ -10,8 +10,6 @@ defmodule Consumer.CdcConsumer do
   use Gnat.Jetstream.PullConsumer
   require Logger
 
-  @consumer_name "elixir_cdc_consumer"
-
   def start_link(consumer_config) do
     Gnat.Jetstream.PullConsumer.start_link(__MODULE__, consumer_config, name: __MODULE__)
   end
@@ -19,8 +17,8 @@ defmodule Consumer.CdcConsumer do
   @impl true
   def init(%Gnat.Jetstream.API.Consumer{} = consumer_config) do
     # Get stream name from environment variable or use default
-    stream_name = Map.get(consumer_config, :stream_name, "CDC_BRIDGE")
-    consumer_name = Map.get(consumer_config, :durable_name, @consumer_name)
+    stream_name = Map.fetch!(consumer_config, :stream_name)
+    consumer_name = Map.fetch!(consumer_config, :durable_name)
 
     # Ensure NATS connection and stream exists before starting consumer
     with :ok <- ensure_jetstream_enabled(),
