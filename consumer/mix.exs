@@ -5,7 +5,7 @@ defmodule Consumer.MixProject do
     [
       app: :consumer,
       version: "0.1.0",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
@@ -35,8 +35,8 @@ defmodule Consumer.MixProject do
 
   defp deps do
     [
-      {:gnat, "~> 1.14"},
-      {:jetstream, "~> 0.0.9"},
+      {:gnat, "~> 1.16"},
+      # {:jetstream, "~> 0.0.9"},
       {:msgpax, "~> 2.4"},
       {:postgrex, "~> 0.22"},
       {:ecto_sql, "~> 3.14"},
