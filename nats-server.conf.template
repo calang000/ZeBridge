@@ -1,6 +1,7 @@
 # nats-server.conf — generated from nats-server.conf.template by nats-config-gen.
-# ${NATS_BRIDGE_NKEY_PUB}, ${NATS_ALICE_PASSWORD}, ${NATS_BOB_PASSWORD} and ${OPEN_TENANT}
-# are substituted at startup (nats-config-gen, from .env.admin).
+# ${NATS_BRIDGE_NKEY_PUB}, ${NATS_ALICE_PASSWORD}, ${NATS_BOB_PASSWORD},
+# ${NATS_JOHN_PASSWORD} and ${OPEN_TENANT} are substituted at startup (nats-config-gen,
+# from .env.admin).
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # This file is where PROTOCOL.md §7.1 stops being a claim and becomes a fact.
@@ -127,6 +128,20 @@ BOB_READ = [
   "_INBOX.>"
 ]
 
+# ⚠️ `john` has NO `cdc.<tenant>.>` line — he is mapped to OPEN_TENANT in
+# `zebridge_user_tenants`, not to a private tenant, so there is no tenant stream for him
+# to read. Public tables plus the open tenant are everything he is entitled to.
+JOHN_READ = [
+  "cdc.users.>"                # public tables
+  "cdc.${OPEN_TENANT}.>"       # HIS tenant, in the open-mapping sense — same subject as
+                                # alice's and bob's open-tenant reads, by design
+  "init.>"
+  "mutation_ack.john.>"        # HIS own verdicts
+  "$KV.schemas.>"
+  "$KV.snapshots.>"
+  "_INBOX.>"
+]
+
 authorization {
 
   # No `default_permissions`: an unlisted user should be able to do nothing, and a
@@ -209,10 +224,37 @@ authorization {
           "$JS.API.STREAM.INFO.CDC_PUBLIC"
           "$JS.API.STREAM.INFO.KV_schemas"
           "$JS.API.STREAM.INFO.KV_snapshots"
+          "$JS.API.STREAM.INFO.KV_tenants"
           "$JS.API.DIRECT.GET.KV_schemas.>"
           "$JS.API.DIRECT.GET.KV_snapshots.>"
           "$JS.API.STREAM.MSG.GET.KV_schemas"
           "$JS.API.STREAM.MSG.GET.KV_snapshots"
+
+          # ⚠️ PROTOCOL.md Step 0: alice may fetch ONLY her own key. Direct Get puts
+          # the key in the SUBJECT, which is what makes this scopable at all — unlike
+          # KV_schemas/KV_snapshots above, this bucket is deliberately NOT wholesale
+          # (NOTES.md §1.12 part 3: leaking one principal's tenant must not disclose
+          # the roster).
+          #
+          # ⚠️ Measured, not guessed: the subject is
+          # `$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.<key>` — the KV bucket's own
+          # internal subject (`$KV.<bucket>.<key>`) as the suffix, not the bare key.
+          # A first attempt granting just `...KV_tenants.alice` was refused with
+          # `Publish Violation - Subject "...KV_tenants.$KV.tenants.alice"` in the
+          # server log — that mismatch is what fixed the line below.
+          "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.alice"
+
+          # Deliberately absent, and not an oversight:
+          #   $JS.API.STREAM.MSG.GET.KV_tenants   — selects the key from the request
+          #     BODY, not the subject, so NATS cannot scope it per-key. Granting this
+          #     would let alice fetch bob's tenant by asking for his key in the body.
+          #   $JS.API.CONSUMER.CREATE/INFO/MSG.NEXT.KV_tenants — a consumer reads the
+          #     whole stream regardless of key, the same "stream is the read boundary"
+          #     problem §1.8/§1.12 describe for CDC.
+          # Confirmed empirically, not assumed: with only the exact Direct Get grant
+          # above, `nats kv get` never attempted a consumer fallback — one Publish
+          # Violation on the exact subject, then the client's own request timeout. No
+          # consumer grant is needed for a plain `kv.get()`.
           "$JS.ACK.>"
         ] }
         subscribe = { allow: $ALICE_READ }
@@ -298,13 +340,77 @@ authorization {
           "$JS.API.STREAM.INFO.CDC_PUBLIC"
           "$JS.API.STREAM.INFO.KV_schemas"
           "$JS.API.STREAM.INFO.KV_snapshots"
+          "$JS.API.STREAM.INFO.KV_tenants"
           "$JS.API.DIRECT.GET.KV_schemas.>"
           "$JS.API.DIRECT.GET.KV_snapshots.>"
           "$JS.API.STREAM.MSG.GET.KV_schemas"
           "$JS.API.STREAM.MSG.GET.KV_snapshots"
+
+          # See alice's block above for why this is the exact key and not a wildcard,
+          # and why STREAM.MSG.GET.KV_tenants / CONSUMER.*.KV_tenants are absent.
+          "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.bob"
           "$JS.ACK.>"
         ] }
         subscribe = { allow: $BOB_READ }
+    } }
+
+    # ── a third principal, public-only — no tenant, no tenant stream ───────────
+    #
+    # `john` is mapped to OPEN_TENANT (`_default`) in `zebridge_user_tenants`, not to a
+    # private tenant. That is a deliberate membership, not an absence of one — see
+    # `init.write.template.sql`'s `zebridge_guard_tenant()`: an *unmapped* principal
+    # omitting the tenant column on a write is refused (`check_violation`), because
+    # `_default` stopped being a coalesce fallback and became a mapping like any other.
+    # Being IN this file at all (a NATS user exists) is a separate gate from being
+    # mapped in Postgres — one without the other still cannot do anything: no NATS
+    # user means no connection at all, and no Postgres mapping means an omitted-column
+    # write is refused even once connected.
+    #
+    # No `$JS.API.CONSUMER.*.CDC_JOHN` grants below, because there is no such stream —
+    # he has no private tenant to have one. `CDC_PUBLIC` and the open-tenant subject
+    # are the whole of what he can read, same mechanism as alice's and bob's public
+    # reads, just without a second stream alongside it.
+    { user: "john", password: "${NATS_JOHN_PASSWORD}", permissions: {
+        publish = { allow: [
+          "mutation.john.>"
+
+          "snapshot.request.>"
+          "init.schema.>"
+
+          "$JS.API.INFO"
+
+          "$JS.API.CONSUMER.CREATE.INIT",           "$JS.API.CONSUMER.CREATE.INIT.>"
+          "$JS.API.CONSUMER.CREATE.CDC_PUBLIC",     "$JS.API.CONSUMER.CREATE.CDC_PUBLIC.>"
+          "$JS.API.CONSUMER.CREATE.KV_schemas",     "$JS.API.CONSUMER.CREATE.KV_schemas.>"
+          "$JS.API.CONSUMER.CREATE.KV_snapshots",   "$JS.API.CONSUMER.CREATE.KV_snapshots.>"
+          "$JS.API.CONSUMER.INFO.INIT.>"
+          "$JS.API.CONSUMER.INFO.CDC_PUBLIC.>"
+          "$JS.API.CONSUMER.INFO.KV_schemas.>"
+          "$JS.API.CONSUMER.INFO.KV_snapshots.>"
+
+          "$JS.API.CONSUMER.MSG.NEXT.INIT.>"
+          "$JS.API.CONSUMER.MSG.NEXT.CDC_PUBLIC.>"
+          "$JS.API.CONSUMER.MSG.NEXT.KV_schemas.>"
+          "$JS.API.CONSUMER.MSG.NEXT.KV_snapshots.>"
+          "$JS.API.STREAM.INFO.INIT"
+          "$JS.API.STREAM.INFO.CDC_PUBLIC"
+          "$JS.API.STREAM.INFO.KV_schemas"
+          "$JS.API.STREAM.INFO.KV_snapshots"
+          "$JS.API.STREAM.INFO.KV_tenants"
+          "$JS.API.DIRECT.GET.KV_schemas.>"
+          "$JS.API.DIRECT.GET.KV_snapshots.>"
+          "$JS.API.STREAM.MSG.GET.KV_schemas"
+          "$JS.API.STREAM.MSG.GET.KV_snapshots"
+
+          # Granted even though `$KV.tenants` has no entry for john — without this he
+          # gets a Permissions Violation on the attempt itself (indistinguishable from
+          # a server misconfiguration in the client's log) instead of the clean
+          # key-not-found `resolveTenant()` already treats as a normal, expected
+          # outcome for a public-only principal.
+          "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.john"
+          "$JS.ACK.>"
+        ] }
+        subscribe = { allow: $JOHN_READ }
     } }
   ]
 
