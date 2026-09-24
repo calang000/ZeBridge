@@ -38,8 +38,21 @@ config.resolver.extraNodeModules = new Proxy(
 // line still breaks the bundle (§10ij). The stub throws if anything actually calls it.
 const stub = path.resolve(__dirname, 'src/node-builtin-stub.js');
 const defaultResolve = config.resolver.resolveRequest;
+const fs = require('node:fs');
+// A bare specifier that THIS app's node_modules holds resolves from here, whichever
+// file asked. The linked library's own `import('js-sha256')` (the streaming digest,
+// §10ix) otherwise resolved into zb-client-ts/node_modules/.pnpm — outside the project
+// root — and Android's bundle then asked for a relative path that does not exist
+// ("Unable to resolve module ./zb-client-ts/node_modules/.pnpm/js-sha256…", 2026-09-24);
+// iOS had happened to load the same path. `extraNodeModules` only catches what normal
+// resolution MISSES, and the walk up from zb-client-ts/src does not miss it.
+const bare = /^(?!\.|\/|node:)[^/]+(\/[^/]+)?/;
 config.resolver.resolveRequest = (context, moduleName, platform) => {
   if (moduleName.startsWith('node:')) return { type: 'sourceFile', filePath: stub };
+  const m = bare.exec(moduleName);
+  if (m && !context.originModulePath.startsWith(appModules) && fs.existsSync(path.join(appModules, m[0]))) {
+    return (defaultResolve ?? context.resolveRequest)({ ...context, originModulePath: path.join(__dirname, 'index.js') }, moduleName, platform);
+  }
   return (defaultResolve ?? context.resolveRequest)(context, moduleName, platform);
 };
 
