@@ -1,12 +1,40 @@
 # ZeBridge
 
+A bidirectional, local-first sync engine between Postgres and edge SQLite/PGLITE/Postgres/DuckDB clients over NATS
+
+![Zig support](https://img.shields.io/badge/Zig-0.17.1-color?logo=zig&color=%23f3ab20) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![Tests](https://img.shields.io/badge/tested-scenarios-green)](https://github.com/ndrean/zebridge/blob/main/TEST_SCENARIOS.md)
+
+## Table of contents
+
+- [Try it with Docker](#try-it-with-docker)
+- [Build an app](#build-an-app)
+- [Install the hub](#install-the-hub)
+- [Your backend: sign in, then invite](#your-backend-sign-in-then-invite)
+- [The app](#the-app)
+- [Write order: what waits for what](#write-order-what-waits-for-what)
+- [Write conflicts: who wins](#write-conflicts-who-wins)
+- [Choose the local database](#choose-the-local-database)
+- [Connect a service, if you need one](#connect-a-service-if-you-need-one)
+- [Compared with PowerSync and ElectricSQL](#compared-with-powersync-and-electricsql)
+- [How it works](#how-it-works)
+- [Optional leaves](#optional-leaves)
+- [Deploy](#deploy)
+- [Prepare your tables](#prepare-your-tables)
+- [Scaling and availability](#scaling-and-availability)
+- [Fit and boundaries](#fit-and-boundaries)
+- [Examples](#examples)
+- [Testing and performance](#testing-and-performance)
+- [Measured](#measured)
+- [Documentation](#documentation)
+- [Build from source](#build-from-source)
+
+---
+
 **Local PostgreSQL replicas for apps and services, over NATS.**
 
 <p align="center">
 <img width="200" height="200" alt="zebridge-logo" src="https://github.com/user-attachments/assets/3b0b7c42-a94b-45ff-a9d7-274fdf26132c" />
 </p>
-
-![Zig support](https://img.shields.io/badge/Zig-0.17.1-color?logo=zig&color=%23f3ab20) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![Tests](https://img.shields.io/badge/tested-scenarios-green)](https://github.com/ndrean/zebridge/blob/main/TEST_SCENARIOS.md)
 
 ZeBridge keeps a local database on each device, queues writes while it is offline, and synchronizes through NATS when it reconnects. PostgreSQL remains authoritative: it applies the rules, resolves conflicting writes, and returns a verdict to the app.
 
@@ -512,3 +540,11 @@ A comparison with PowerSync on the same workload is in [Compared with PowerSync]
 Published packages and images are the simplest starting point. To work on the implementation, use the repository's Zig 0.17 toolchain requirements and dependency pins in `build.zig.zon`. The NATS client is a submodule: the fork `ndrean/nats.zig`, branch `main` (upstream plus our patches, one commit each); see [DISTRIBUTION](DISTRIBUTION.md) for platform builds and packaging, [PG](PG.md) for the `pgoutput` binary formats the bridge decodes, and [CLAUDE.md](CLAUDE.md) for a map of the tree, the build and test commands and the scenarios that act as the real tests.
 
 ZeBridge is licensed under [Apache 2.0](LICENSE).
+
+## Contributing
+
+Open an issue before a large change.
+
+## License
+
+`Apache-2.0` — see [LICENSE](LICENSE), which is the original licence and has not been modified.
